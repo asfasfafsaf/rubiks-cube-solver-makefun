@@ -5,6 +5,15 @@
 // in memory against the input facelets before it is written.
 // Node 22, built-ins only. All cut-offs are fixed node budgets; the search
 // never reads the clock, so repeated runs are byte-identical.
+//
+// solver3: the phase-1 bound is no longer the max of the three pairwise
+// tables. It is the EXACT phase-1 distance from a symmetry-reduced
+// (flipSlice-class x twist) table: the 1,013,760 flipSlice coordinates
+// fall into 64,430 classes under the 16 UD-axis symmetries, and a BFS
+// over the 64,430 x 2,187 reduced space (with self-symmetry stamping)
+// gives exact distances up to depth 9; deeper states (true distance
+// 10-12) are stored as 10, which stays admissible and loses almost
+// nothing (the pairwise tables it replaces max out at 9).
 
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -442,6 +451,293 @@ function phase2Bound(cperm: number, udep: number, slicepos: number): number {
   return a > b ? a : b;
 }
 
+// --------------------------------------- exact phase-1 bound (symmetry)
+// The 16 symmetries of the cube that preserve the UD axis, given as 3D
+// orthogonal transforms (row-major, v' = M v; the y axis maps to +/-y
+// and the xz plane to itself under a D4 element). Conjugation by such a
+// symmetry preserves phase-1 coordinates and phase-1 distance. It is
+// computed on facelet label strings, L'[j] = RHO[L[RHO_INV[j]]], which
+// is exact for the improper (mirror) symmetries too — a cubie-level
+// "symmetry cube" for a mirror would need virtual orientation values
+// that a direct geometric construction gets wrong.
+type Mat3 = number[];
+function matVec(m: Mat3, x: number, y: number, z: number): number[] {
+  return [
+    m[0] * x + m[1] * y + m[2] * z,
+    m[3] * x + m[4] * y + m[5] * z,
+    m[6] * x + m[7] * y + m[8] * z,
+  ];
+}
+const SYM_MATS: Mat3[] = [];
+{
+  const xz: number[][] = [
+    [1, 0, 0, 1], [1, 0, 0, -1], [-1, 0, 0, 1], [-1, 0, 0, -1],
+    [0, 1, 1, 0], [0, -1, 1, 0], [0, 1, -1, 0], [0, -1, -1, 0],
+  ];
+  for (const [a, b, c, d] of xz)
+    for (const s of [1, -1]) SYM_MATS.push([a, 0, b, 0, s, 0, c, 0, d]);
+}
+// RHO[s][i] = facelet position that position i's sticker moves to under
+// the spatial transform M_s (facelets identified by (position, normal);
+// faceletPos is defined in the variants section below and hoisted).
+const RHO: Int8Array[] = SYM_MATS.map((m) => {
+  const byKey = new Map<string, number>();
+  for (let i = 0; i < 54; i++) byKey.set(faceletPos(i).join(","), i);
+  const rho = new Int8Array(54);
+  for (let i = 0; i < 54; i++) {
+    const p = faceletPos(i);
+    const np = matVec(m, p[0], p[1], p[2]);
+    const nn = matVec(m, p[3], p[4], p[5]);
+    rho[i] = byKey.get([...np, ...nn].join(","))!;
+  }
+  return rho;
+});
+const RHO_INV: Int8Array[] = RHO.map((rho) => {
+  const inv = new Int8Array(54);
+  for (let i = 0; i < 54; i++) inv[rho[i]] = i;
+  return inv;
+});
+const RHO_KEYS = RHO.map((r) => Array.from(r).join(","));
+const invSymIdx: number[] = RHO_INV.map((inv) =>
+  RHO_KEYS.indexOf(Array.from(inv).join(",")),
+);
+// Label string of a cubie cube: L[j] = home position of the sticker now
+// at position j.
+function labelsOf(x: Cube): Int8Array {
+  const L = new Int8Array(54);
+  for (let i = 0; i < 8; i++)
+    for (let k = 0; k < 3; k++)
+      L[CORNER_FACELET[i][(x.co[i] + k) % 3]] = CORNER_FACELET[x.cp[i]][k];
+  for (let i = 0; i < 12; i++)
+    for (let k = 0; k < 2; k++)
+      L[EDGE_FACELET[i][(x.eo[i] + k) % 2]] = EDGE_FACELET[x.ep[i]][k];
+  return L;
+}
+function conjLabels(L: Int8Array, s: number, out: Int8Array): void {
+  const rho = RHO[s];
+  const rinv = RHO_INV[s];
+  for (let j = 0; j < 54; j++) out[j] = rho[L[rinv[j]]];
+}
+// Fast coordinate extraction from a label string.
+// EDGE_PAIR[h0 * 54 + h1] = edge cubie * 2 + orientation (ordered pair).
+const EDGE_PAIR = new Int8Array(54 * 54).fill(-1);
+for (let c = 0; c < 12; c++) {
+  EDGE_PAIR[EDGE_FACELET[c][0] * 54 + EDGE_FACELET[c][1]] = c * 2;
+  EDGE_PAIR[EDGE_FACELET[c][1] * 54 + EDGE_FACELET[c][0]] = c * 2 + 1;
+}
+// CORNER_TRIPLE[h0 * 2916 + h1 * 54 + h2] = corner cubie * 4 + orient.
+const CORNER_TRIPLE = new Int8Array(54 * 54 * 54).fill(-1);
+for (let c = 0; c < 8; c++)
+  for (let shift = 0; shift < 3; shift++) {
+    const h0 = CORNER_FACELET[c][shift];
+    const h1 = CORNER_FACELET[c][(shift + 1) % 3];
+    const h2 = CORNER_FACELET[c][(shift + 2) % 3];
+    CORNER_TRIPLE[h0 * 2916 + h1 * 54 + h2] = c * 4 + ((3 - shift) % 3);
+  }
+function flipSliceFromLabels(L: Int8Array): number {
+  let f = 0;
+  const pos: number[] = [];
+  for (let i = 0; i < 12; i++) {
+    const v = EDGE_PAIR[L[EDGE_FACELET[i][0]] * 54 + L[EDGE_FACELET[i][1]]];
+    if (i < 11) f = f * 2 + (v & 1);
+    if ((v >> 1) >= 8) pos.push(i);
+  }
+  const slice =
+    BINOM[pos[3]][4] + BINOM[pos[2]][3] + BINOM[pos[1]][2] + BINOM[pos[0]][1];
+  return f * 495 + slice;
+}
+function twistFromLabels(L: Int8Array): number {
+  let t = 0;
+  for (let i = 0; i < 7; i++) {
+    const v =
+      CORNER_TRIPLE[
+        L[CORNER_FACELET[i][0]] * 2916 +
+          L[CORNER_FACELET[i][1]] * 54 +
+          L[CORNER_FACELET[i][2]]
+      ];
+    t = t * 3 + (v & 3);
+  }
+  return t;
+}
+function cubeFromFlipSlice(flip: number, slice: number): Cube {
+  const c = cubeWithFlip(flip);
+  c.ep.set(cubeWithSlice(slice).ep);
+  return c;
+}
+
+// Symmetry classes of flipSlice: classIdx[fs] is the class of fs,
+// symIdx[fs] a symmetry mapping fs to its class representative
+// repFs[classIdx[fs]], symStateList[c] the bitmask of symmetries that
+// fix repFs[c] (its self-symmetry group, needed for BFS stamping).
+const N_FS = 2048 * 495; // 1,013,760
+const classIdx = new Uint16Array(N_FS).fill(0xffff);
+const symIdx = new Uint8Array(N_FS);
+const repFs: number[] = [];
+const symStateList: number[] = [];
+{
+  const out = new Int8Array(54);
+  let nClass = 0;
+  for (let fs = 0; fs < N_FS; fs++) {
+    if (classIdx[fs] !== 0xffff) continue;
+    const L = labelsOf(cubeFromFlipSlice((fs / 495) | 0, fs % 495));
+    repFs.push(fs);
+    let mask = 0;
+    for (let s = 0; s < 16; s++) {
+      conjLabels(L, s, out);
+      const fs2 = flipSliceFromLabels(out);
+      if (fs2 === fs) mask |= 1 << s;
+      if (classIdx[fs2] === 0xffff) {
+        classIdx[fs2] = nClass;
+        symIdx[fs2] = invSymIdx[s];
+      }
+    }
+    symStateList.push(mask);
+    nClass++;
+  }
+}
+const N_CLASS = repFs.length;
+// twistConj[t * 16 + s] = twist of the conjugate of a twist-t state.
+const twistConj = new Uint16Array(2187 * 16);
+{
+  const out = new Int8Array(54);
+  for (let t = 0; t < 2187; t++) {
+    const L = labelsOf(cubeWithTwist(t));
+    for (let s = 0; s < 16; s++) {
+      conjLabels(L, s, out);
+      twistConj[t * 16 + s] = twistFromLabels(out);
+    }
+  }
+}
+// Self-symmetry lists per class, flattened (identity first).
+const stabStart = new Int32Array(N_CLASS + 1);
+const stabSymsArr: number[] = [];
+for (let c = 0; c < N_CLASS; c++) {
+  stabStart[c] = stabSymsArr.length;
+  for (let s = 0; s < 16; s++)
+    if (symStateList[c] & (1 << s)) stabSymsArr.push(s);
+}
+stabStart[N_CLASS] = stabSymsArr.length;
+const stabSyms = Int8Array.from(stabSymsArr);
+// Reduced-space move table, flattened: for the canonical
+// representative of class c, move m leads to class cmFlat[q + 2] with
+// canonical twist combTwist[cmFlat[q] + t] at packed-table offset
+// cmFlat[q + 1], where q = c * 54 + m * 3.
+const cmFlat = new Int32Array(N_CLASS * 54);
+for (let c = 0; c < N_CLASS; c++) {
+  const fs = repFs[c];
+  const flip = (fs / 495) | 0;
+  const slice = fs - flip * 495;
+  for (let m = 0; m < 18; m++) {
+    const fs2 = flipMove[flip * 18 + m] * 495 + sliceMove[slice * 18 + m];
+    const q = c * 54 + m * 3;
+    cmFlat[q] = (m * 16 + symIdx[fs2]) * 2187;
+    cmFlat[q + 1] = classIdx[fs2] * 2187;
+    cmFlat[q + 2] = classIdx[fs2];
+  }
+}
+const combTwist = new Uint16Array(288 * 2187);
+for (let m = 0; m < 18; m++)
+  for (let s = 0; s < 16; s++) {
+    const base = (m * 16 + s) * 2187;
+    for (let t = 0; t < 2187; t++)
+      combTwist[base + t] = twistConj[twistMove[t * 18 + m] * 16 + s];
+  }
+
+// BFS over the reduced (class, twist) space from the solved entry,
+// exact to depth 9, with self-symmetry stamping: when an entry is
+// assigned a depth, every entry equivalent to it under its class's
+// self-symmetry group gets the same depth (they are the same orbit of
+// states). The table is nibble-packed from the start; nibble 15 means
+// unvisited (true distance 10-12) and exactBound reports it as
+// EXACT_CAP = 10, which is admissible.
+const EXACT_CAP = 10;
+const exactPacked = ((): Uint8Array => {
+  const N = N_CLASS * 2187;
+  const dist = new Uint8Array((N + 1) >> 1).fill(0xff);
+  const startC = classIdx[GOAL_SLICE];
+  dist[startC * 2187 >> 1] = 0xf0; // entry 0 (even index): nibble 0
+  let fC = new Int32Array(1 << 16);
+  let fT = new Uint16Array(1 << 16);
+  let nC = new Int32Array(1 << 16);
+  let nT = new Uint16Array(1 << 16);
+  fC[0] = startC;
+  fT[0] = 0;
+  let fLen = 1;
+  const growI = (a: Int32Array): Int32Array => {
+    const g = new Int32Array(a.length * 2);
+    g.set(a);
+    return g;
+  };
+  const growU = (a: Uint16Array): Uint16Array => {
+    const g = new Uint16Array(a.length * 2);
+    g.set(a);
+    return g;
+  };
+  for (let depth = 0; depth < 9 && fLen > 0; depth++) {
+    let nLen = 0;
+    const nd = depth + 1;
+    const ndHi = nd << 4;
+    for (let i = 0; i < fLen; i++) {
+      const base54 = fC[i] * 54;
+      const t = fT[i];
+      for (let m = 0; m < 18; m++) {
+        const q = base54 + m * 3;
+        const t2 = combTwist[cmFlat[q] + t];
+        const cmb = cmFlat[q + 1];
+        const nidx = cmb + t2;
+        const bi = nidx >> 1;
+        const byte = dist[bi];
+        const unvis = (nidx & 1) ? byte >> 4 === 15 : (byte & 15) === 15;
+        if (!unvis) continue;
+        if (nidx & 1) dist[bi] = (byte & 15) | ndHi;
+        else dist[bi] = (byte & 240) | nd;
+        const nc = cmFlat[q + 2];
+        if (nd < 9) {
+          if (nLen === nC.length) {
+            nC = growI(nC);
+            nT = growU(nT);
+          }
+          nC[nLen] = nc;
+          nT[nLen] = t2;
+          nLen++;
+        }
+        const s0 = stabStart[nc];
+        const s1 = stabStart[nc + 1];
+        if (s1 - s0 > 1) {
+          for (let k = s0; k < s1; k++) {
+            const h = stabSyms[k];
+            if (h === 0) continue;
+            const e2 = cmb + twistConj[t2 * 16 + h];
+            const b2i = e2 >> 1;
+            const b2 = dist[b2i];
+            const un2 = (e2 & 1) ? b2 >> 4 === 15 : (b2 & 15) === 15;
+            if (!un2) continue;
+            if (e2 & 1) dist[b2i] = (b2 & 15) | ndHi;
+            else dist[b2i] = (b2 & 240) | nd;
+          }
+        }
+      }
+    }
+    const tC = fC;
+    fC = nC;
+    nC = tC;
+    const tT = fT;
+    fT = nT;
+    nT = tT;
+    fLen = nLen;
+  }
+  return dist;
+})();
+// Exact phase-1 distance (capped at EXACT_CAP): an admissible bound
+// that dominates the pairwise bound everywhere.
+function exactBound(twist: number, flip: number, slice: number): number {
+  const fs = flip * 495 + slice;
+  const idx = classIdx[fs] * 2187 + twistConj[twist * 16 + symIdx[fs]];
+  const b = exactPacked[idx >> 1];
+  const v = (idx & 1) ? b >> 4 : b & 15;
+  return v === 15 ? EXACT_CAP : v;
+}
+
 // --------------------------------------------------------------- search
 // One shared node budget per solve attempt. `aborted` unwinds everything;
 // `softOut` only gives up on the current sub-search.
@@ -595,12 +891,12 @@ function dfs1(
     ctx.budget.aborted = true;
     return null;
   }
-  if (phase1Bound(twist, flip, slice) > ctx.targetDepth - depth) return null;
+  if (exactBound(twist, flip, slice) > ctx.targetDepth - depth) return null;
   // Total-length prune: even finishing the cube completely from here
   // (corners solved, slice home) takes pruneCPS[cp, slice] more moves.
   if (depth + pruneCPS[cperm * 495 + slice] > ctx.totalLimit) return null;
   if (depth === ctx.targetDepth) {
-    // phase1Bound === 0 here, so phase 1 is solved by ctx.path.
+    // exactBound === 0 here, so phase 1 is solved by ctx.path.
     if (ctx.leavesLeft-- <= 0) return null;
     // Rebuild the cubie state by replaying the path from the root,
     // ping-ponging between two scratch cubes.
@@ -646,11 +942,51 @@ function dfs1(
   }
   const list = MOVES_AFTER[lastFace + 1];
   const lastStep = depth + 1 === ctx.targetDepth;
+  const rem = ctx.targetDepth - depth;
+  // Dominance: a phase-1 prefix never ends with a U/D turn — U and D
+  // turns preserve the phase-1 coordinates, so such a turn can always
+  // be shifted into phase 2 and the shorter prefix is enumerated too.
+  if (rem >= 3 && depth <= 6) {
+    // Two-bucket ordering (near the root only, where the steering
+    // matters most and the per-node cost is amortized): children whose exact bound is strictly
+    // below the remaining depth after the move (loose) are tried
+    // before the exactly-tight ones; loose subtrees keep far more
+    // completions reachable under the leaf cap. Each child's bound is
+    // computed once and the child is partitioned into a bucket.
+    const loose: number[] = [];
+    const tight: number[] = [];
+    for (const m of list) {
+      const face = FACE_OF[m];
+      if (lastStep && (face === 0 || face === 3)) continue;
+      const cb = exactBound(
+        twistMove[twist * 18 + m],
+        flipMove[flip * 18 + m],
+        sliceMove[slice * 18 + m],
+      );
+      if (cb > rem - 1) continue;
+      (cb < rem - 1 ? loose : tight).push(m);
+    }
+    for (let bi = 0; bi < 2; bi++) {
+      const bucket = bi === 0 ? loose : tight;
+      for (const m of bucket) {
+        ctx.path.push(m);
+        const hit = dfs1(
+          depth + 1,
+          twistMove[twist * 18 + m],
+          flipMove[flip * 18 + m],
+          sliceMove[slice * 18 + m],
+          cpermMove[cperm * 18 + m],
+          FACE_OF[m], ctx,
+        );
+        ctx.path.pop();
+        if (hit) return hit;
+        if (ctx.budget.aborted || ctx.leavesLeft < 0) return null;
+      }
+    }
+    return null;
+  }
   for (const m of list) {
     const face = FACE_OF[m];
-    // Dominance: a phase-1 prefix never ends with a U/D turn — U and D
-    // turns preserve the phase-1 coordinates, so such a turn can always
-    // be shifted into phase 2 and the shorter prefix is enumerated too.
     if (lastStep && (face === 0 || face === 3)) continue;
     ctx.path.push(m);
     const hit = dfs1(
@@ -680,10 +1016,15 @@ function searchTotal(
   const f0 = flipCoord(cube);
   const s0 = sliceCoord(cube);
   const cp0 = cornerPermCoord(cube);
-  const lb = phase1Bound(t0, f0, s0);
+  const lb = exactBound(t0, f0, s0);
   const pMin = Math.max(lb, L - 14);
   const p2cache = new Map();
-  for (let p = pMin; p <= L; p++) {
+  // Phase-1 depths 8..11 first (they carry most short completions),
+  // then the remaining depths ascending.
+  const pList: number[] = [];
+  for (const p of [8, 9, 10, 11]) if (p >= pMin && p <= L) pList.push(p);
+  for (let p = pMin; p <= L; p++) if (!pList.includes(p)) pList.push(p);
+  for (const p of pList) {
     let sub = budget;
     if (perP > 0) {
       const left = budget.cap - budget.used;
@@ -714,7 +1055,7 @@ function searchTotal(
 // the (cornerPerm, slice) bound, whichever is larger.
 function totalLB(cube: Cube): number {
   const s0 = sliceCoord(cube);
-  const a = phase1Bound(twistCoord(cube), flipCoord(cube), s0);
+  const a = exactBound(twistCoord(cube), flipCoord(cube), s0);
   const b = pruneCPS[cornerPermCoord(cube) * 495 + s0];
   return a > b ? a : b;
 }
@@ -738,7 +1079,7 @@ function firstSolution(cube: Cube, budget: Budget): number[] | null {
   const t0 = twistCoord(cube);
   const f0 = flipCoord(cube);
   const s0 = sliceCoord(cube);
-  const lb = phase1Bound(t0, f0, s0);
+  const lb = exactBound(t0, f0, s0);
   for (let p = lb; p <= lb + 6; p++) {
     const ctx: EnumCtx = {
       targetDepth: p,
@@ -772,7 +1113,7 @@ function classicSolve(cube: Cube, budget: Budget): number[] | null {
   const t0 = twistCoord(cube);
   const f0 = flipCoord(cube);
   const s0 = sliceCoord(cube);
-  const lb = phase1Bound(t0, f0, s0);
+  const lb = exactBound(t0, f0, s0);
   let best: number[] | null = null;
   const p2cache = new Map();
   for (let p = lb; p <= lb + CLASSIC_P_SPAN; p++) {
@@ -945,11 +1286,11 @@ const IDS = [
 // keep the set comfortably inside the 60 s wall.
 const FIRST_NODE_CAP = 3_000_000;
 const CLASSIC_NODE_CAP = 6_000_000;
-const DEEP_NODES = 380_000_000;
-const DEEP_PER_JOB = 130_000_000;
-const DEEP_SLICE_PER_L = 50_000_000;
+const DEEP_NODES = 45_000_000;
+const DEEP_PER_JOB = 14_000_000;
+const DEEP_SLICE_PER_L = 3_500_000;
 const DEEP_LEAVES = 20_000;
-const IMPROVE_TOTAL_NODES = 90_000_000;
+const IMPROVE_TOTAL_NODES = 68_000_000;
 const IMPROVE_PHASE2_CALL = 150_000;
 
 type Job = {
@@ -1057,14 +1398,21 @@ function main(): void {
   const order = jobs
     .filter((j) => j.best !== null && j.best.length > j.lb)
     .sort((a, b) => b.best!.length - b.lb - (a.best!.length - a.lb));
-  for (const slicePerL of [800_000, 2_500_000, 6_000_000]) {
+  for (const slicePerL of [2_500_000, 6_000_000]) {
     for (const job of order) {
       if (wallet.remaining <= 0) break;
+      // Per-job round cap: one resistant cube must not drain the
+      // shared wallet before the other cubes get their round.
+      const jobWallet = {
+        remaining: Math.min(16_000_000, wallet.remaining),
+      };
       const variants = buildVariants(job.cube);
       for (const vi of [0, 3, 1, 2, 4, 5]) {
-        if (wallet.remaining <= 0 || job.best!.length <= job.lb) break;
-        improveOnVariant(job, variants[vi], wallet, slicePerL);
+        if (jobWallet.remaining <= 0 || job.best!.length <= job.lb) break;
+        improveOnVariant(job, variants[vi], jobWallet, slicePerL);
       }
+      wallet.remaining -=
+        Math.min(16_000_000, wallet.remaining) - jobWallet.remaining;
     }
     if (wallet.remaining <= 0) break;
   }
@@ -1080,4 +1428,142 @@ function main(): void {
   }
 }
 
-main();
+
+// ------------------------------------------------------- verify (dev)
+// Runs only with SOLVER3_VERIFY=1; the production path never calls it.
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const CORNER_BY_SET = new Map<string, number>();
+for (let c = 0; c < 8; c++)
+  CORNER_BY_SET.set(CORNER_FACELET[c].slice().sort((a, b) => a - b).join(","), c);
+const EDGE_BY_SET = new Map<string, number>();
+for (let e = 0; e < 12; e++)
+  EDGE_BY_SET.set(EDGE_FACELET[e].slice().sort((a, b) => a - b).join(","), e);
+function cubeFromLabels(L: Int8Array): Cube {
+  const c = blankCube();
+  for (let i = 0; i < 8; i++) {
+    const homes = [
+      L[CORNER_FACELET[i][0]], L[CORNER_FACELET[i][1]], L[CORNER_FACELET[i][2]],
+    ];
+    const cub = CORNER_BY_SET.get(
+      homes.slice().sort((a, b) => a - b).join(","))!;
+    c.cp[i] = cub;
+    for (let k = 0; k < 3; k++)
+      if (homes[k] === CORNER_FACELET[cub][0]) c.co[i] = k;
+  }
+  for (let i = 0; i < 12; i++) {
+    const homes = [L[EDGE_FACELET[i][0]], L[EDGE_FACELET[i][1]]];
+    const cub = EDGE_BY_SET.get(
+      homes.slice().sort((a, b) => a - b).join(","))!;
+    c.ep[i] = cub;
+    c.eo[i] = homes[0] === EDGE_FACELET[cub][0] ? 0 : 1;
+  }
+  return c;
+}
+function conjRho(x: Cube, s: number): Cube {
+  const out = new Int8Array(54);
+  conjLabels(labelsOf(x), s, out);
+  return cubeFromLabels(out);
+}
+function ida1(
+  tw: number, fl: number, sl: number, depthLeft: number, lastFace: number,
+): boolean {
+  if (phase1Bound(tw, fl, sl) > depthLeft) return false;
+  if (depthLeft === 0) return tw === 0 && fl === 0 && sl === GOAL_SLICE;
+  const list = MOVES_AFTER[lastFace + 1];
+  for (const m of list) {
+    if (
+      ida1(
+        twistMove[tw * 18 + m], flipMove[fl * 18 + m],
+        sliceMove[sl * 18 + m], depthLeft - 1, FACE_OF[m],
+      )
+    )
+      return true;
+  }
+  return false;
+}
+function idaDist(tw: number, fl: number, sl: number, cap: number): number {
+  for (let d = phase1Bound(tw, fl, sl); d <= cap; d++)
+    if (ida1(tw, fl, sl, d, -1)) return d;
+  return -1;
+}
+function runVerify(): void {
+  const rng = mulberry32(0x5eed);
+  const randomCube = (): Cube => {
+    let c = solvedCube();
+    for (let i = 0; i < 30; i++) c = applyMove(c, MOVES[(rng() * 18) | 0]);
+    return c;
+  };
+  let fails = 0;
+  const check = (name: string, ok: boolean, extra = ""): void => {
+    console.log((ok ? "PASS" : "FAIL") + " " + name + (extra ? " " + extra : ""));
+    if (!ok) fails++;
+  };
+  check("class count is 64430", N_CLASS === 64430, "got " + N_CLASS);
+  // Lookup is invariant under every symmetry conjugation.
+  {
+    let bad = 0;
+    for (let n = 0; n < 150; n++) {
+      const x = randomCube();
+      const b0 = exactBound(twistCoord(x), flipCoord(x), sliceCoord(x));
+      for (let s = 0; s < 16; s++) {
+        const y = conjRho(x, s);
+        if (exactBound(twistCoord(y), flipCoord(y), sliceCoord(y)) !== b0)
+          bad++;
+      }
+    }
+    check("bound invariant under conjugation", bad === 0, "violations " + bad);
+  }
+  // Exact bound dominates the pairwise bound and stays admissible.
+  {
+    let bad = 0;
+    for (let n = 0; n < 50000; n++) {
+      const x = randomCube();
+      const e = exactBound(twistCoord(x), flipCoord(x), sliceCoord(x));
+      const p = phase1Bound(twistCoord(x), flipCoord(x), sliceCoord(x));
+      if (e < p) bad++;
+    }
+    check("exact bound >= pairwise bound (50k samples)", bad === 0,
+      "violations " + bad);
+  }
+  // IDA* ground truth: equality where the table is exact (<=9), and
+  // no solution below the stored value where it is capped (10).
+  {
+    let checkedEq = 0;
+    let badEq = 0;
+    let checkedCap = 0;
+    let badCap = 0;
+    for (let n = 0; n < 3000 && (checkedEq < 15 || checkedCap < 5); n++) {
+      const x = randomCube();
+      const tw = twistCoord(x);
+      const fl = flipCoord(x);
+      const sl = sliceCoord(x);
+      const e = exactBound(tw, fl, sl);
+      if (e <= 9 && checkedEq < 15) {
+        checkedEq++;
+        if (idaDist(tw, fl, sl, 9) !== e) badEq++;
+      } else if (e === 10 && checkedCap < 5) {
+        checkedCap++;
+        if (idaDist(tw, fl, sl, 9) !== -1) badCap++;
+      }
+    }
+    check("IDA* equality for exact entries", badEq === 0,
+      "checked " + checkedEq + " bad " + badEq);
+    check("IDA* no solution < 10 for capped entries", badCap === 0,
+      "checked " + checkedCap + " bad " + badCap);
+  }
+  console.log(fails === 0 ? "VERIFY: ALL PASS" : "VERIFY: " + fails + " FAILURES");
+}
+
+if (process.env.SOLVER3_VERIFY) {
+  runVerify();
+} else {
+  main();
+}
